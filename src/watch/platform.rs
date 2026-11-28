@@ -9,7 +9,8 @@ use super::{
 };
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, WatcherKind};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,12 @@ const NATIVE_MAX_WATCH_ROOTS: usize = 50_000;
 const FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const FALLBACK_MAX_EVENTS: usize = 4096;
 const FALLBACK_MAX_ENTRIES: usize = 50_000;
+/// A polling scan may take at most this share of the time between scans (1/n): a tree that
+/// takes 100 ms to scan is scanned at most every two seconds.
+const POLLING_COST_FACTOR: u32 = 20;
+/// How often a tree too large to poll completely asks for a full refresh, which covers the
+/// part the bounded scan cannot see.
+const TRUNCATED_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug)]
 pub struct NativeWatcherFactory {
@@ -708,18 +715,25 @@ struct Fingerprint {
 }
 
 struct Snapshot {
-    entries: BTreeMap<PathBuf, Fingerprint>,
+    entries: HashMap<OsString, Fingerprint>,
     overflow: bool,
 }
 
 pub struct PollingRepositoryWatcher {
     targets: Vec<WatchTarget>,
     excluded_worktree_roots: Vec<PathBuf>,
-    baseline: BTreeMap<PathBuf, Fingerprint>,
+    baseline: HashMap<OsString, Fingerprint>,
     poll_interval: Duration,
     max_events: usize,
     max_entries: usize,
     temporary_paths: TemporaryPathRules,
+    /// When the next scan may start: `poll_interval` after the last one, or longer when
+    /// scanning is expensive (see [`POLLING_COST_FACTOR`]).
+    next_scan: Instant,
+    /// Whether the last snapshot stopped at `max_entries`.
+    truncated: bool,
+    /// When a truncated tree last asked for a full refresh.
+    truncated_refresh: Option<Instant>,
 }
 
 impl PollingRepositoryWatcher {
@@ -767,12 +781,14 @@ impl PollingRepositoryWatcher {
                 "watcher bounds must be nonzero",
             ));
         }
+        let started = Instant::now();
         let initial = snapshot(
             &targets,
             &excluded_worktree_roots,
             &temporary_paths,
             max_entries,
         )?;
+        let next_scan = next_scan_after(started, poll_interval);
         Ok(Self {
             targets,
             excluded_worktree_roots,
@@ -781,53 +797,97 @@ impl PollingRepositoryWatcher {
             max_events,
             max_entries,
             temporary_paths,
+            next_scan,
+            // The registration's own rescan covers the part a truncated baseline misses.
+            truncated: initial.overflow,
+            truncated_refresh: initial.overflow.then(Instant::now),
         })
     }
 
     fn scan(&mut self) -> Result<WatchBatch, WatchError> {
+        let started = Instant::now();
         let current = snapshot(
             &self.targets,
             &self.excluded_worktree_roots,
             &self.temporary_paths,
             self.max_entries,
         )?;
-        let mut paths = BTreeSet::new();
-        paths.extend(self.baseline.keys().cloned());
-        paths.extend(current.entries.keys().cloned());
-        let mut changes = Vec::new();
-        let mut overflow = current.overflow;
-        for path in paths {
-            let kind = match (self.baseline.get(&path), current.entries.get(&path)) {
-                (None, Some(_)) => Some(WatchChangeKind::Created),
-                (Some(_), None) => Some(WatchChangeKind::Removed),
-                (Some(before), Some(after)) if before != after => Some(WatchChangeKind::Modified),
-                _ => None,
-            };
-            if let Some(kind) = kind {
-                if changes.len() < self.max_events {
-                    changes.push(WatchChange { path, kind });
-                } else {
-                    overflow = true;
+        self.next_scan = next_scan_after(started, self.poll_interval);
+        let mut differences: Vec<(&OsString, WatchChangeKind)> = Vec::new();
+        for (path, before) in &self.baseline {
+            match current.entries.get(path) {
+                None => differences.push((path, WatchChangeKind::Removed)),
+                Some(after) if after != before => {
+                    differences.push((path, WatchChangeKind::Modified));
                 }
+                Some(_) => {}
             }
         }
+        for path in current.entries.keys() {
+            if !self.baseline.contains_key(path) {
+                differences.push((path, WatchChangeKind::Created));
+            }
+        }
+        differences.sort_unstable_by(|left, right| left.0.cmp(right.0));
+        let mut overflow = differences.len() > self.max_events;
+        let changes = differences
+            .into_iter()
+            .take(self.max_events)
+            .map(|(path, kind)| WatchChange {
+                path: PathBuf::from(path),
+                kind,
+            })
+            .collect();
+        // A tree larger than the bound hides changes beyond it: ask for a full refresh when the
+        // scan first stops short and then only now and then, not after every scan (each one would
+        // run a complete status).
+        if current.overflow {
+            let now = Instant::now();
+            let due = !self.truncated
+                || self.truncated_refresh.is_none_or(|last| {
+                    now.saturating_duration_since(last) >= TRUNCATED_REFRESH_INTERVAL
+                });
+            if due {
+                overflow = true;
+                self.truncated_refresh = Some(now);
+            }
+        } else {
+            self.truncated_refresh = None;
+        }
+        self.truncated = current.overflow;
         self.baseline = current.entries;
         Ok(WatchBatch { changes, overflow })
     }
 }
 
+/// When the scan that started at `started` (and ends now) lets the next one begin.
+fn next_scan_after(started: Instant, poll_interval: Duration) -> Instant {
+    let finished = Instant::now();
+    let cost = finished.saturating_duration_since(started);
+    finished + poll_interval.max(cost.saturating_mul(POLLING_COST_FACTOR))
+}
+
 impl RepositoryWatcherPort for PollingRepositoryWatcher {
+    /// Scans when the next scan is due, so callers that wait without a timeout in a loop do not
+    /// rescan the tree on every call.
     fn wait(&mut self, timeout: Duration) -> Result<WatchBatch, WatchError> {
         let deadline = Instant::now() + timeout;
         loop {
-            let batch = self.scan()?;
-            if batch.overflow || !batch.changes.is_empty() || Instant::now() >= deadline {
-                return Ok(batch);
+            let now = Instant::now();
+            if now >= self.next_scan {
+                let batch = self.scan()?;
+                if batch.overflow || !batch.changes.is_empty() {
+                    return Ok(batch);
+                }
             }
-            thread::sleep(
-                self.poll_interval
-                    .min(deadline.saturating_duration_since(Instant::now())),
-            );
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(WatchBatch {
+                    changes: Vec::new(),
+                    overflow: false,
+                });
+            }
+            thread::sleep(self.next_scan.min(deadline).saturating_duration_since(now));
         }
     }
 }
@@ -838,7 +898,7 @@ fn snapshot(
     temporary_paths: &TemporaryPathRules,
     max_entries: usize,
 ) -> Result<Snapshot, WatchError> {
-    let mut entries = BTreeMap::new();
+    let mut entries = HashMap::new();
     let mut overflow = false;
     for target in targets {
         scan_path(
@@ -862,7 +922,7 @@ fn scan_path(
     worktree_scope: bool,
     excluded_worktree_roots: &[PathBuf],
     temporary_paths: &TemporaryPathRules,
-    entries: &mut BTreeMap<PathBuf, Fingerprint>,
+    entries: &mut HashMap<OsString, Fingerprint>,
     max_entries: usize,
     overflow: &mut bool,
 ) -> Result<(), WatchError> {
@@ -879,7 +939,7 @@ fn scan_path(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(io_error(path, &error)),
     };
-    if entries.len() >= max_entries && !entries.contains_key(path) {
+    if entries.len() >= max_entries && !entries.contains_key(path.as_os_str()) {
         *overflow = true;
         return Ok(());
     }
@@ -894,7 +954,7 @@ fn scan_path(
         EntryKind::Other
     };
     entries.insert(
-        path.to_path_buf(),
+        path.as_os_str().to_owned(),
         Fingerprint {
             kind,
             len: if file_type.is_dir() {
@@ -1289,5 +1349,90 @@ mod p02_native_watch_tests {
         );
         drop(watcher);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn polling_directory(name: &str, files: usize) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "devmil-watch-{name}-{}-{}",
+            std::process::id(),
+            NEXT_DIRECTORY.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        for file in 0..files {
+            fs::write(directory.join(format!("file-{file}")), b"x").unwrap();
+        }
+        fs::canonicalize(&directory).unwrap()
+    }
+
+    fn polling_watcher(
+        root: &Path,
+        poll_interval: Duration,
+        max_entries: usize,
+    ) -> PollingRepositoryWatcher {
+        PollingRepositoryWatcher::new(
+            vec![WatchTarget {
+                path: root.to_path_buf(),
+                recursive: true,
+                scope: WatchScope::Worktree,
+            }],
+            Vec::new(),
+            poll_interval,
+            64,
+            max_entries,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn polling_waits_without_timeout_do_not_rescan_before_the_interval() {
+        let root = polling_directory("cadence", 2);
+        let mut watcher = polling_watcher(&root, Duration::from_millis(300), 100);
+        fs::write(root.join("created"), b"new").unwrap();
+        // Callers poll with a zero timeout in a tight loop; none of these may scan yet.
+        for _ in 0..20 {
+            let batch = watcher.wait(Duration::ZERO).unwrap();
+            assert!(batch.changes.is_empty() && !batch.overflow);
+        }
+        let batch = watcher.wait(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            batch.changes,
+            vec![WatchChange {
+                path: root.join("created"),
+                kind: WatchChangeKind::Created,
+            }]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn polling_a_truncated_tree_does_not_request_a_refresh_after_every_scan() {
+        let root = polling_directory("truncated", 12);
+        // The root and four files fit; the rest of the tree is beyond the bound.
+        let mut watcher = polling_watcher(&root, Duration::from_millis(10), 5);
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(15));
+            let batch = watcher.wait(Duration::ZERO).unwrap();
+            assert!(
+                !batch.overflow,
+                "a steadily truncated tree requested a full refresh"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn polling_requests_one_refresh_when_a_tree_outgrows_the_bound() {
+        let root = polling_directory("outgrown", 2);
+        let mut watcher = polling_watcher(&root, Duration::from_millis(10), 5);
+        for file in 0..10 {
+            fs::write(root.join(format!("added-{file}")), b"x").unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(watcher.wait(Duration::ZERO).unwrap().overflow);
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(15));
+            assert!(!watcher.wait(Duration::ZERO).unwrap().overflow);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }
