@@ -223,6 +223,30 @@ impl MergeSourceName<'_> {
     }
 }
 
+/// The source a merge message names in its first line, as `git merge` and `git fmt-merge-msg`
+/// write it (`Merge branch 'topic' into main`, `Merge remote-tracking branch 'origin/topic'`,
+/// `Merge tag 'v1.0'`). None for messages naming several sources, commits or anything else.
+#[must_use]
+pub fn merge_message_source(message: &str) -> Option<MergeSourceName<'_>> {
+    let line = message.lines().next()?.strip_prefix("Merge ")?;
+    let (kind, rest) = [
+        ("remote-tracking branch '", 0),
+        ("branch '", 1),
+        ("tag '", 2),
+    ]
+    .into_iter()
+    .find_map(|(prefix, kind)| line.strip_prefix(prefix).map(|rest| (kind, rest)))?;
+    let (name, tail) = rest.split_once('\'')?;
+    if name.is_empty() || !(tail.is_empty() || tail.starts_with(" into ") || tail == " of .") {
+        return None;
+    }
+    Some(match kind {
+        0 => MergeSourceName::RemoteTrackingBranch(name),
+        1 => MergeSourceName::Branch(name),
+        _ => MergeSourceName::Tag(name),
+    })
+}
+
 /// `git fmt-merge-msg`: reads [`merge_message_input`] and prints the message `git merge
 /// <name>` would write, honoring `merge.log`, `merge.suppressDest` and the current branch.
 #[must_use]
@@ -449,6 +473,33 @@ mod merge_message_tests {
             line(MergeSourceName::Tag("v1.0")),
             format!("{oid}\t\ttag 'v1.0' of .\n")
         );
+    }
+
+    #[test]
+    fn the_source_is_read_back_from_the_first_line() {
+        for (message, source) in [
+            (
+                "Merge branch 'topic'\n",
+                Some(MergeSourceName::Branch("topic")),
+            ),
+            (
+                "Merge branch 'feature/a' into side\n\n* feature/a:\n  one\n",
+                Some(MergeSourceName::Branch("feature/a")),
+            ),
+            (
+                "Merge remote-tracking branch 'origin/topic'",
+                Some(MergeSourceName::RemoteTrackingBranch("origin/topic")),
+            ),
+            ("Merge tag 'v1.0'\n", Some(MergeSourceName::Tag("v1.0"))),
+            ("Merge branches 'a' and 'b'\n", None),
+            ("Merge branch 'a' and tag 'b'\n", None),
+            ("Merge commit '1111'\n", None),
+            ("Merge branch ''\n", None),
+            ("Fix things\n", None),
+            ("", None),
+        ] {
+            assert_eq!(merge_message_source(message), source, "{message}");
+        }
     }
 
     #[test]
