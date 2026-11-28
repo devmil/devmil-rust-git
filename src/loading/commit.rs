@@ -287,7 +287,10 @@ impl CommitLoader {
             MAX_COMMIT_DETAIL_BATCH_BYTES,
             Some(input),
         )?;
-        parse_detail_batch(commits, &bytes).map_err(|failure| failure.with_activity_id(activity))
+        let mut details = parse_detail_batch(commits, &bytes)
+            .map_err(|failure| failure.with_activity_id(activity))?;
+        hide_shallow_parents(worktree, &mut details);
+        Ok(details)
     }
     /// Loads one typed component, retaining the original bounded command strategy.
     ///
@@ -309,6 +312,35 @@ impl CommitLoader {
             HistoryReadKind::Detail => session.read_commit_detail(request),
             HistoryReadKind::Files => session.read_commit_files(request),
             HistoryReadKind::Diff => session.read_commit_diff(request),
+        }
+    }
+}
+
+/// A shallow clone's boundary commits name parents the repository does not
+/// have; Git treats them as root commits (the common directory's `shallow`
+/// file lists them). `cat-file` shows the raw object, so their parents are
+/// dropped here, as `git log` does, and their changes compare with the empty
+/// tree instead of failing on a missing parent.
+fn hide_shallow_parents(worktree: &WorktreeId, details: &mut [CommitDetail]) {
+    if details.iter().all(|detail| detail.parents.is_empty()) {
+        return;
+    }
+    let shallow = worktree
+        .repository()
+        .common_git_dir()
+        .as_path()
+        .join("shallow");
+    let Ok(listed) = std::fs::read(shallow) else {
+        return;
+    };
+    let boundaries: std::collections::HashSet<&[u8]> = listed
+        .split(|byte| *byte == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .filter(|line| !line.is_empty())
+        .collect();
+    for detail in details {
+        if boundaries.contains(detail.commit.as_str().as_bytes()) {
+            detail.parents.clear();
         }
     }
 }
@@ -589,7 +621,12 @@ impl ReadSession<'_> {
                 parse_commit_detail(request.commit().clone(), &bytes)
                     .map_err(|failure| failure.with_activity_id(activity))
             })
-            .map(HistoryReadValue::Detail)
+            .map(|detail| {
+                let mut details = [detail];
+                hide_shallow_parents(request.worktree(), &mut details);
+                let [detail] = details;
+                HistoryReadValue::Detail(detail)
+            })
         });
         outcome
     }
@@ -940,5 +977,91 @@ mod batch_tests {
         assert_eq!(details[0], details[1]);
         assert_eq!(calls, 1);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_shallow_boundary_commit_has_no_parents() {
+        let base = std::env::temp_dir().join(format!(
+            "devmil-commit-shallow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = base.join("source");
+        let clone = base.join("clone");
+        std::fs::create_dir_all(&source).unwrap();
+        let git = |directory: &std::path::Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(directory)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "protocol.file.allow=always",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        };
+        git(&source, &["init", "-q"]);
+        for subject in ["first", "second"] {
+            std::fs::write(source.join("file.txt"), subject).unwrap();
+            git(&source, &["add", "file.txt"]);
+            git(&source, &["commit", "-qm", subject]);
+        }
+        let url = format!("file://{}", source.display());
+        git(&base, &["clone", "-q", "--depth", "1", &url, "clone"]);
+        let oid = ObjectId::parse(
+            String::from_utf8(git(&clone, &["rev-parse", "HEAD"]))
+                .unwrap()
+                .trim(),
+        )
+        .unwrap();
+        let worktree = WorktreeId::new(
+            RepositoryId::new(RepositoryPath::new(clone.join(".git")).unwrap()),
+            RepositoryPath::new(&clone).unwrap(),
+            RepositoryPath::new(clone.join(".git")).unwrap(),
+        );
+        let mut executor = |command| {
+            ActivityGitRunner::run_private(command, ActivityId::new(1).unwrap(), None, &mut |_| {})
+        };
+        let loader = CommitLoader::new("git");
+        let request = CommitReadRequest::new(
+            worktree.clone(),
+            oid.clone(),
+            CommitDiffBase::EmptyTree,
+            HistoryReadKind::Detail,
+        );
+        let HistoryReadValue::Detail(detail) = loader.load(&request, &mut executor, None).unwrap()
+        else {
+            panic!("a detail");
+        };
+        assert!(detail.parents.is_empty());
+        let details = loader
+            .load_details(&worktree, std::slice::from_ref(&oid), &mut executor, None)
+            .unwrap();
+        assert!(details[0].parents.is_empty());
+        // The boundary's changes compare with the empty tree.
+        let files = CommitReadRequest::new(
+            worktree,
+            oid,
+            CommitDiffBase::EmptyTree,
+            HistoryReadKind::Files,
+        );
+        assert!(loader.load(&files, &mut executor, None).is_ok());
+        std::fs::remove_dir_all(base).unwrap();
     }
 }
