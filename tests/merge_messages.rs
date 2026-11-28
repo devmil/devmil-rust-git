@@ -1,11 +1,9 @@
 mod support;
 
-use devmil_git::merge::{
-    merge_arguments_with_message, merge_message_arguments, merge_message_input, MergeMode,
-    MergeSourceName,
-};
+use devmil_git::merge::{merge_arguments_with_message, MergeMode, MergeSourceName};
+use devmil_git::probes::merge_message;
 use devmil_git::types::ObjectId;
-use support::{run_argv, succeeded, Fixture};
+use support::{executor, run_argv, succeeded, Fixture};
 
 /// Two repositories with the same history: `main` and a diverged `topic`, also as a
 /// remote-tracking branch and a tag.
@@ -22,14 +20,15 @@ fn diverged(name: &str) -> (Fixture, ObjectId) {
 }
 
 fn message_for(fixture: &Fixture, commit: &ObjectId, source: MergeSourceName<'_>) -> String {
-    let mut result = run_argv(
+    let mut execute = executor();
+    merge_message(
+        std::ffi::OsStr::new("git"),
         &fixture.repo(),
-        &merge_message_arguments(),
-        &[],
-        Some(merge_message_input(commit, source).unwrap()),
-    );
-    assert!(succeeded(&result));
-    String::from_utf8(result.stdout.take_bytes()).unwrap()
+        commit,
+        source,
+        &mut execute,
+    )
+    .unwrap()
 }
 
 #[test]
