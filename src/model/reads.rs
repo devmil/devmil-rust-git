@@ -459,6 +459,14 @@ pub(super) fn complete_reload(shared: &Shared) {
 pub(super) fn has_pending(state: &State) -> bool {
     !state.reads.interactive.is_empty() || !state.reads.background.is_empty()
 }
+pub(super) fn has_admissible(state: &State, admission: ReadAdmission) -> bool {
+    state
+        .reads
+        .interactive
+        .iter()
+        .chain(state.reads.background.iter())
+        .any(|read| admission.admits(read))
+}
 /// Whether an interactive read other than a reload ticket is waiting.
 pub(super) fn has_interactive(state: &State) -> bool {
     state
@@ -584,5 +592,21 @@ mod tests {
                 b"background-2".to_vec(),
             ]
         );
+    }
+
+    #[test]
+    fn has_admissible_matches_take_read_admission_rules() {
+        let mut queue = ReadQueue::default();
+        let mut scoped = pending(b"scoped");
+        scoped.scoped = true;
+        queue.background.push_back(scoped);
+        assert!(ReadAdmission::All.admits(&queue.background[0]));
+        assert!(ReadAdmission::Scoped.admits(&queue.background[0]));
+        assert!(!ReadAdmission::Immutable.admits(&queue.background[0]));
+
+        let mut immutable = pending(b"immutable");
+        immutable.immutable = true;
+        queue.interactive.push_back(immutable);
+        assert!(ReadAdmission::Immutable.admits(&queue.interactive[0]));
     }
 }

@@ -359,10 +359,11 @@ pub(super) fn run(path: &std::path::Path, shared: &Arc<Shared>) {
                 super::RefreshReadPolicy::ConcurrentScoped => Some(reads::ReadAdmission::Scoped),
             }
         };
-        let processed = !block_reads_until_refresh
-            && admission.is_some_and(|admission| {
-                cache.process_one(shared, &mut WorkerExecutor(shared), admission)
-            });
+        if !block_reads_until_refresh {
+            if let Some(admission) = admission {
+                cache.process_one(shared, &mut WorkerExecutor(shared), admission);
+            }
+        }
         drop(activity);
         let busy = refreshing.is_some()
             || pending_refresh
@@ -398,10 +399,14 @@ pub(super) fn run(path: &std::path::Path, shared: &Arc<Shared>) {
             state.worker_busy = busy;
             shared.changed.notify_all();
         }
+        // Check admissibility under the state lock right before waiting so a read
+        // enqueued after `process_one` returned `false` cannot miss its wakeup.
+        let has_admissible_read = !block_reads_until_refresh
+            && admission.is_some_and(|admission| reads::has_admissible(&state, admission));
         if !state.load_pending
             && !state.refresh_pending
             && !shared.watcher_notified.load(Ordering::Acquire)
-            && (!reads::has_pending(&state) || !processed)
+            && !has_admissible_read
             && !shared.cancel.load(Ordering::Acquire)
         {
             match wait_timeout {
