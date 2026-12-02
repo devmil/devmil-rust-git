@@ -334,6 +334,27 @@ pub fn parse_branch_upstreams(bytes: &[u8]) -> Result<Vec<BranchUpstream>, RefsP
     Ok(rows)
 }
 
+/// Splits a remote-tracking reference (`refs/remotes/<remote>/<branch>` or `<remote>/<branch>`)
+/// into its configured `(remote, branch)` pair.
+///
+/// Remote names may contain `/`, so the longest configured remote that prefixes the reference
+/// followed by `/` and a non-empty branch name wins instead of splitting at the first slash.
+pub fn split_remote_branch<R, I>(reference: &str, remotes: I) -> Option<(&str, &str)>
+where
+    R: AsRef<str>,
+    I: IntoIterator<Item = R>,
+{
+    let short = reference.strip_prefix("refs/remotes/").unwrap_or(reference);
+    remotes
+        .into_iter()
+        .filter_map(|remote| {
+            let remote = remote.as_ref();
+            let branch = short.strip_prefix(remote)?.strip_prefix('/')?;
+            (!remote.is_empty() && !branch.is_empty()).then(|| (&short[..remote.len()], branch))
+        })
+        .max_by_key(|(remote, _)| remote.len())
+}
+
 /// Malformed reference, remote, stash, or linked-worktree output.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RefsParseError;
@@ -966,5 +987,29 @@ mod tests {
         .is_err());
         assert!(parse_stashes(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\0stash@{0}\0").is_err());
         assert!(parse_remotes(b"remote.origin.url\nhttps://example.test/repo").is_err());
+    }
+
+    #[test]
+    fn split_remote_branch_matches_longest_configured_remote() {
+        let remotes = ["origin", "team", "team/source"];
+        assert_eq!(
+            split_remote_branch("refs/remotes/origin/main", remotes),
+            Some(("origin", "main"))
+        );
+        assert_eq!(
+            split_remote_branch("origin/feat/nested", remotes),
+            Some(("origin", "feat/nested"))
+        );
+        assert_eq!(
+            split_remote_branch("refs/remotes/team/source/topic/one", remotes),
+            Some(("team/source", "topic/one"))
+        );
+        assert_eq!(
+            split_remote_branch("team/source/topic", remotes),
+            Some(("team/source", "topic"))
+        );
+        assert_eq!(split_remote_branch("origin/", remotes), None);
+        assert_eq!(split_remote_branch("unknown/main", remotes), None);
+        assert_eq!(split_remote_branch("refs/remotes/origin/main", [""]), None);
     }
 }
