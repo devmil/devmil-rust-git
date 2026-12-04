@@ -2121,9 +2121,16 @@ mod platform {
     use std::os::windows::process::CommandExt;
 
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    /// Console programs such as git.exe started by a GUI application otherwise
+    /// open a console window for their lifetime. The child still gets a hidden
+    /// console, which its own console children (ssh, hooks) share.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    /// The creation flags of every Git and taskkill child.
+    pub(super) const CHILD_CREATION_FLAGS: u32 = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
 
     pub fn prepare(command: &mut Command) {
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        command.creation_flags(CHILD_CREATION_FLAGS);
     }
 
     pub fn request_termination(process_id: u32) {
@@ -2136,7 +2143,9 @@ mod platform {
 
     fn taskkill(process_id: u32, force: bool) -> io::Result<()> {
         let mut command = Command::new("taskkill.exe");
-        command.args(["/PID", &process_id.to_string(), "/T"]);
+        command
+            .args(["/PID", &process_id.to_string(), "/T"])
+            .creation_flags(CREATE_NO_WINDOW);
         if force {
             command.arg("/F");
         }
@@ -2155,6 +2164,15 @@ mod platform {
 
 #[cfg(not(any(unix, windows)))]
 compile_error!("devmil-git has no process-tree adapter for this operating system");
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    #[test]
+    fn children_open_no_console_window_and_get_their_own_group() {
+        // CREATE_NO_WINDOW and CREATE_NEW_PROCESS_GROUP.
+        assert_eq!(super::platform::CHILD_CREATION_FLAGS, 0x0800_0200);
+    }
+}
 
 #[cfg(test)]
 mod tests {
