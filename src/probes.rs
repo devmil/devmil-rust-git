@@ -183,6 +183,35 @@ pub fn is_ancestor(
     exit_answer(&result, true)
 }
 
+/// The message `git merge <name>` writes when merging `commit` under `source`'s name, from
+/// `git fmt-merge-msg` in `worktree` (current branch, `merge.log`, `merge.suppressDest`). Pair
+/// it with [`crate::merge::merge_arguments_with_message`] to merge the exact commit a caller
+/// checked while keeping the name in the commit.
+///
+/// # Errors
+/// Rejects names that cannot be written on one line; reports launch, cancellation, truncated
+/// or non-UTF-8 output and Git failures.
+pub fn merge_message(
+    executable: &OsStr,
+    worktree: &Path,
+    commit: &ObjectId,
+    source: crate::merge::MergeSourceName<'_>,
+    executor: &mut dyn CommandExecutor,
+) -> Result<String, ProbeFailure> {
+    let input =
+        crate::merge::merge_message_input(commit, source).ok_or(ProbeFailure::InvalidArgument)?;
+    let arguments = crate::merge::merge_message_arguments();
+    let arguments = arguments.iter().map(String::as_str).collect::<Vec<_>>();
+    let command = probe_command(executable, worktree, &arguments, SMALL_PROBE_OUTPUT_BYTES)
+        .stdin_bytes(input);
+    let output = successful_output(executor.execute(command))?;
+    let message = String::from_utf8(output).map_err(|_| ProbeFailure::InvalidOutput)?;
+    if message.trim().is_empty() {
+        return Err(ProbeFailure::InvalidOutput);
+    }
+    Ok(message)
+}
+
 /// Lists unmerged index paths once each, in index order, with `git ls-files --unmerged -z`.
 ///
 /// Paths are Git's raw bytes (no quoting, no lossy conversion).

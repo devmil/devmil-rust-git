@@ -204,6 +204,85 @@ pub fn merge_arguments_with_mode(source: &str, mode: MergeMode) -> Vec<String> {
     ]
 }
 
+/// How `git merge <name>` names what it merges in its message: the kind of reference and its
+/// short name (`topic`, `origin/topic`, `v1.0`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MergeSourceName<'a> {
+    Branch(&'a str),
+    RemoteTrackingBranch(&'a str),
+    Tag(&'a str),
+}
+
+impl MergeSourceName<'_> {
+    fn describe(self) -> (&'static str, String) {
+        match self {
+            Self::Branch(name) => ("branch", name.to_owned()),
+            Self::RemoteTrackingBranch(name) => ("remote-tracking branch", name.to_owned()),
+            Self::Tag(name) => ("tag", name.to_owned()),
+        }
+    }
+}
+
+/// The source a merge message names in its first line, as `git merge` and `git fmt-merge-msg`
+/// write it (`Merge branch 'topic' into main`, `Merge remote-tracking branch 'origin/topic'`,
+/// `Merge tag 'v1.0'`). None for messages naming several sources, commits or anything else.
+#[must_use]
+pub fn merge_message_source(message: &str) -> Option<MergeSourceName<'_>> {
+    let line = message.lines().next()?.strip_prefix("Merge ")?;
+    let (kind, rest) = [
+        ("remote-tracking branch '", 0),
+        ("branch '", 1),
+        ("tag '", 2),
+    ]
+    .into_iter()
+    .find_map(|(prefix, kind)| line.strip_prefix(prefix).map(|rest| (kind, rest)))?;
+    let (name, tail) = rest.split_once('\'')?;
+    if name.is_empty() || !(tail.is_empty() || tail.starts_with(" into ") || tail == " of .") {
+        return None;
+    }
+    Some(match kind {
+        0 => MergeSourceName::RemoteTrackingBranch(name),
+        1 => MergeSourceName::Branch(name),
+        _ => MergeSourceName::Tag(name),
+    })
+}
+
+/// `git fmt-merge-msg`: reads [`merge_message_input`] and prints the message `git merge
+/// <name>` would write, honoring `merge.log`, `merge.suppressDest` and the current branch.
+#[must_use]
+pub fn merge_message_arguments() -> Vec<String> {
+    vec!["fmt-merge-msg".to_owned()]
+}
+
+/// The input of [`merge_message_arguments`] for merging `commit` under `source`'s name, the
+/// line `git merge` itself writes. None when the name is empty or holds a line break or tab.
+#[must_use]
+pub fn merge_message_input(commit: &ObjectId, source: MergeSourceName<'_>) -> Option<Vec<u8>> {
+    let (kind, name) = source.describe();
+    if name.is_empty() || name.contains(['\n', '\r', '\t', '\0']) {
+        return None;
+    }
+    Some(format!("{}\t\t{kind} '{name}' of .\n", commit.as_str()).into_bytes())
+}
+
+/// Merges the exact commit `commit` with `message`, typically [`merge_message_arguments`]'
+/// output, so the commit keeps its source's name (`Merge branch 'topic'`) although Git is
+/// given the object ID it was checked against. `--no-log`: the message already carries the
+/// `merge.log` summary when that is configured.
+#[must_use]
+pub fn merge_arguments_with_message(
+    commit: &ObjectId,
+    mode: MergeMode,
+    message: &str,
+) -> Vec<String> {
+    let mut arguments = merge_arguments_with_mode(commit.as_str(), mode);
+    arguments.splice(
+        3..3,
+        ["--no-log".to_owned(), "-m".to_owned(), message.to_owned()],
+    );
+    arguments
+}
+
 /// Builds arguments preserving the caller's commit order.
 pub fn cherry_pick_arguments(commits: &[ObjectId]) -> Vec<String> {
     let mut arguments = vec!["cherry-pick".to_owned()];
@@ -332,6 +411,19 @@ mod command_tests {
             vec!["merge", "--no-edit", "--no-ff", "refs/heads/topic"]
         );
         assert_eq!(
+            merge_arguments_with_message(&second, MergeMode::NoFastForward, "Merge branch 'topic'"),
+            vec![
+                "merge",
+                "--no-edit",
+                "--no-ff",
+                "--no-log",
+                "-m",
+                "Merge branch 'topic'",
+                second.as_str()
+            ]
+        );
+        assert_eq!(merge_message_arguments(), ["fmt-merge-msg"]);
+        assert_eq!(
             revert_arguments(&first),
             vec!["revert", "--no-edit", first.as_str()]
         );
@@ -356,5 +448,68 @@ mod command_tests {
             sequencer_arguments(SequencerOperation::CherryPick, SequencerAction::Skip),
             vec!["cherry-pick", "--skip"]
         );
+    }
+}
+
+#[cfg(test)]
+mod merge_message_tests {
+    use super::*;
+
+    #[test]
+    fn the_message_input_names_each_kind_of_source_as_git_merge_does() {
+        let commit = ObjectId::parse("1".repeat(40)).unwrap();
+        let line =
+            |source| String::from_utf8(merge_message_input(&commit, source).unwrap()).unwrap();
+        let oid = "1".repeat(40);
+        assert_eq!(
+            line(MergeSourceName::Branch("topic")),
+            format!("{oid}\t\tbranch 'topic' of .\n")
+        );
+        assert_eq!(
+            line(MergeSourceName::RemoteTrackingBranch("origin/topic")),
+            format!("{oid}\t\tremote-tracking branch 'origin/topic' of .\n")
+        );
+        assert_eq!(
+            line(MergeSourceName::Tag("v1.0")),
+            format!("{oid}\t\ttag 'v1.0' of .\n")
+        );
+    }
+
+    #[test]
+    fn the_source_is_read_back_from_the_first_line() {
+        for (message, source) in [
+            (
+                "Merge branch 'topic'\n",
+                Some(MergeSourceName::Branch("topic")),
+            ),
+            (
+                "Merge branch 'feature/a' into side\n\n* feature/a:\n  one\n",
+                Some(MergeSourceName::Branch("feature/a")),
+            ),
+            (
+                "Merge remote-tracking branch 'origin/topic'",
+                Some(MergeSourceName::RemoteTrackingBranch("origin/topic")),
+            ),
+            ("Merge tag 'v1.0'\n", Some(MergeSourceName::Tag("v1.0"))),
+            ("Merge branches 'a' and 'b'\n", None),
+            ("Merge branch 'a' and tag 'b'\n", None),
+            ("Merge commit '1111'\n", None),
+            ("Merge branch ''\n", None),
+            ("Fix things\n", None),
+            ("", None),
+        ] {
+            assert_eq!(merge_message_source(message), source, "{message}");
+        }
+    }
+
+    #[test]
+    fn names_that_would_break_the_line_are_refused() {
+        let commit = ObjectId::parse("1".repeat(40)).unwrap();
+        for name in ["", "a\nb", "a\tb", "a\rb"] {
+            assert_eq!(
+                merge_message_input(&commit, MergeSourceName::Branch(name)),
+                None
+            );
+        }
     }
 }
