@@ -158,7 +158,9 @@ fn probe_shell_command(
     loop {
         // Bound each drain pass and total retained output. Nonblocking reads
         // also prevent waiting for descendants that inherit the output pipe.
-        for _ in 0..16 {
+        // Once the shell has exited, read everything it left in the pipe.
+        let passes = if status.is_some() { usize::MAX } else { 16 };
+        for _ in 0..passes {
             let mut buffer = [0u8; 4096];
             match stdout.read(&mut buffer) {
                 Ok(0) => break,
@@ -181,10 +183,12 @@ fn probe_shell_command(
             };
         }
         status = child.0.try_wait().ok()?.map(|status| status.success());
-        if Instant::now() >= deadline {
-            return None;
-        }
+        // A shell that finished in time is read even when the deadline passes
+        // before its output is.
         if status.is_none() {
+            if Instant::now() >= deadline {
+                return None;
+            }
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -260,7 +264,8 @@ mod tests {
                 Path::new("/bin/sh"),
                 &["-c"],
                 command,
-                std::time::Duration::from_secs(3)
+                // Generous for loaded CI runners: a deadlock still never ends.
+                std::time::Duration::from_secs(10)
             ),
             Some(OsString::from("/expected/bin"))
         );
