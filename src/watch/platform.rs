@@ -423,6 +423,13 @@ fn path_is_relevant_to_targets(
         if target.scope == WatchScope::Worktree && inside_common_metadata {
             return false;
         }
+        if target.scope != WatchScope::Worktree
+            && path
+                .strip_prefix(&target.path)
+                .is_ok_and(is_fsmonitor_daemon_state)
+        {
+            return false;
+        }
         if target.scope == WatchScope::Worktree
             && excluded_worktree_roots
                 .iter()
@@ -435,6 +442,20 @@ fn path_is_relevant_to_targets(
         } else {
             path == target.path
         }
+    })
+}
+
+/// Whether a path below a Git metadata target belongs to Git's built-in file system monitor: its
+/// IPC socket (`fsmonitor--daemon.ipc`) or its sync cookies (`fsmonitor--daemon/cookies/*`). Every
+/// status query creates and deletes a cookie in the worktree's Git directory. For a linked worktree
+/// that directory lies below `<common>/worktrees`, which every worktree of the repository watches,
+/// so reporting cookies would refresh the repository after each of its own status scans.
+fn is_fsmonitor_daemon_state(relative: &Path) -> bool {
+    relative.components().any(|component| {
+        component
+            .as_os_str()
+            .as_encoded_bytes()
+            .starts_with(b"fsmonitor--daemon")
     })
 }
 
@@ -900,10 +921,18 @@ fn snapshot(
 ) -> Result<Snapshot, WatchError> {
     let mut entries = HashMap::new();
     let mut overflow = false;
+    // The worktree root contains the main worktree's Git directory, so judge every scanned path
+    // against all metadata targets rather than only the one being scanned.
+    let metadata_roots = targets
+        .iter()
+        .filter(|target| target.scope != WatchScope::Worktree)
+        .map(|target| target.path.as_path())
+        .collect::<Vec<_>>();
     for target in targets {
         scan_path(
             &target.path,
             target.recursive,
+            &metadata_roots,
             target.scope == WatchScope::Worktree,
             excluded_worktree_roots,
             temporary_paths,
@@ -919,6 +948,7 @@ fn snapshot(
 fn scan_path(
     path: &Path,
     recursive: bool,
+    metadata_roots: &[&Path],
     worktree_scope: bool,
     excluded_worktree_roots: &[PathBuf],
     temporary_paths: &TemporaryPathRules,
@@ -927,6 +957,9 @@ fn scan_path(
     overflow: &mut bool,
 ) -> Result<(), WatchError> {
     if temporary_paths.matches(path)
+        || metadata_roots
+            .iter()
+            .any(|root| path.strip_prefix(root).is_ok_and(is_fsmonitor_daemon_state))
         || (worktree_scope
             && excluded_worktree_roots
                 .iter()
@@ -976,6 +1009,7 @@ fn scan_path(
             scan_path(
                 &child.path(),
                 true,
+                metadata_roots,
                 worktree_scope,
                 excluded_worktree_roots,
                 temporary_paths,
@@ -1349,6 +1383,91 @@ mod p02_native_watch_tests {
         );
         drop(watcher);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn worktree_plans(root: &Path) -> [RepositoryWatchPlan; 2] {
+        use crate::types::{RepositoryId, RepositoryPath, WorktreeId};
+        let common = root.join("main/.git");
+        let repository = RepositoryId::new(RepositoryPath::new(&common).unwrap());
+        [
+            RepositoryWatchPlan::for_worktree(WorktreeId::new(
+                repository.clone(),
+                RepositoryPath::new(root.join("main")).unwrap(),
+                RepositoryPath::new(&common).unwrap(),
+            )),
+            RepositoryWatchPlan::for_worktree(WorktreeId::new(
+                repository,
+                RepositoryPath::new(root.join("linked")).unwrap(),
+                RepositoryPath::new(common.join("worktrees/linked")).unwrap(),
+            )),
+        ]
+    }
+
+    #[test]
+    fn fsmonitor_cookies_of_any_worktree_do_not_refresh_the_repository() {
+        // Git's built-in monitor creates and deletes a cookie in the worktree's Git directory on
+        // every status query. Reporting them made each linked-worktree scan refresh the linked
+        // and the main worktree again, forever.
+        let relevant = |plan: &RepositoryWatchPlan, path: &str| {
+            path_is_relevant_to_targets(
+                Path::new(path),
+                &plan.targets,
+                &[],
+                &TemporaryPathRules::default(),
+            )
+        };
+        for plan in worktree_plans(Path::new("/r")) {
+            for noise in [
+                "/r/main/.git/worktrees/linked/fsmonitor--daemon/cookies/123-4",
+                "/r/main/.git/worktrees/linked/fsmonitor--daemon/cookies",
+                "/r/main/.git/worktrees/linked/fsmonitor--daemon.ipc",
+                "/r/main/.git/fsmonitor--daemon/cookies/123-4",
+                "/r/main/.git/fsmonitor--daemon.ipc",
+            ] {
+                assert!(
+                    !relevant(&plan, noise),
+                    "{noise} refreshed {:?}",
+                    plan.worktree
+                );
+            }
+            for change in [
+                "/r/main/.git/worktrees/linked/HEAD",
+                "/r/main/.git/refs/heads/feature",
+                "/r/main/.git/HEAD",
+            ] {
+                assert!(relevant(&plan, change), "{change} was dropped");
+            }
+        }
+        let [main, linked] = worktree_plans(Path::new("/r"));
+        assert!(relevant(&main, "/r/main/.git/index"));
+        assert!(relevant(&linked, "/r/main/.git/worktrees/linked/index"));
+        // A worktree file that merely shares the name is still user content.
+        assert!(relevant(&linked, "/r/linked/fsmonitor--daemon/notes.txt"));
+    }
+
+    #[test]
+    fn polling_snapshots_skip_fsmonitor_cookies_in_linked_worktree_metadata() {
+        let root = polling_directory("fsmonitor", 0);
+        let cookies = root.join("main/.git/worktrees/linked/fsmonitor--daemon/cookies");
+        fs::create_dir_all(&cookies).unwrap();
+        fs::create_dir_all(root.join("linked")).unwrap();
+        let [main, _] = worktree_plans(&root);
+        let mut watcher = PollingRepositoryWatcher::new(
+            main.targets,
+            Vec::new(),
+            Duration::from_millis(1),
+            64,
+            1_000,
+        )
+        .unwrap();
+        fs::write(cookies.join("123-4"), b"").unwrap();
+        let quiet = watcher.scan().unwrap();
+        assert!(quiet.changes.is_empty(), "{:?}", quiet.changes);
+        let head = root.join("main/.git/worktrees/linked/HEAD");
+        fs::write(&head, b"ref: refs/heads/feature\n").unwrap();
+        let batch = watcher.scan().unwrap();
+        assert!(batch.changes.iter().any(|change| change.path == head));
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn polling_directory(name: &str, files: usize) -> PathBuf {
